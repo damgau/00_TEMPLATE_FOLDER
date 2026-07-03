@@ -64,6 +64,7 @@ from create_xml import pathurl, _rate, _logginginfo, _colorinfo, TICKS_PER_FRAME
 from timeline import _next_id
 from ffbin import ffmpeg
 from progress import ProgressReporter
+from slide_to_text import tokenize
 
 BASE_DIR   = Path(__file__).parent.parent
 OUTPUT_DIR = BASE_DIR / "OUTPUT"
@@ -86,6 +87,17 @@ MIN_DWELL_S    = 5.0            # slides shown shorter than this were flipped pa
 FLOOR_S, CAP_S = 8.0, 25.0      # cutaway duration floor / cap
 WORDS_RATE_S   = 0.3            # seconds of cutaway added per spoken word
 STILL_FILE_DUR = 1_500_000      # notional still-file length (frames); any out is valid
+
+# --- transcript-match pass ("speaker reads a slide out loud -> show it") -------
+# Independent trigger: matches each slide's cleaned text (slide_to_text) against the
+# spoken transcript. Distinctive tokens are idf-weighted so the shared white template
+# vocabulary can't create false hits. Constants promote to flags only if a run needs it.
+TEXT_KEY_TOKENS  = 12           # each slide's signature = its top-K most distinctive (idf) tokens
+TEXT_MIN_TOKENS  = 4            # >=this many signature tokens in the window = a real read
+TEXT_MIN_COVERAGE = 0.30        # >=this fraction of the signature idf-weight must appear in the window
+TEXT_WIN_MAX_S   = 20.0         # a "read" clusters within this span of speech
+MERGE_PAD_S      = 3.0          # screen dwell vs read span this close count as the same event
+MIN_KEEP_S       = 2.0          # after overlap-trim, drop a still shorter than this
 
 # --- V3 still rendering -------------------------------------------------------
 # The deck PNGs are 4:3 content padded to 16:9 with solid bars. For V3 we (a) drop
@@ -418,6 +430,9 @@ def build_cutaways(segs, words):
             "words": n_words, "cue": cue_hit(words, start) if words else False,
             "ordinal_outlier": False,
             "top3": sg.get("top3", []),
+            # source reconciliation (screen pass = default; transcript pass fills these)
+            "source": "screen", "text_score": None, "matched_tokens": [],
+            "cross_validated": False, "text_corrected": False,
         })
     flag_ordinal_outliers(cutaways)
     return cutaways, skipped
@@ -437,6 +452,179 @@ def flag_ordinal_outliers(cutaways):
         if c["confident"]:
             run_max = max(run_max, sid)
     return cutaways
+
+
+# ---------------------------------------------------------------------------
+# Transcript-match pass — "speaker reads a slide out loud -> show it"
+# ---------------------------------------------------------------------------
+
+def load_slide_text(path: Path):
+    """Return (slides, doc_freq) from slide_to_text.py output, or ([], {}) if absent."""
+    if not path.exists():
+        return [], {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data.get("slides", []), data.get("doc_freq", {})
+    except Exception:
+        return [], {}
+
+
+def transcript_token_stream(words):
+    """Flatten transcript words into (token, start_frame) pairs (same tokenizer as the
+    slide text, so both sides normalize identically)."""
+    stream = []
+    for w in words:
+        sf = w.get("start_frame")
+        if sf is None:
+            continue
+        for t in tokenize(w.get("word", "")):
+            stream.append((t, int(sf)))
+    return stream
+
+
+def match_slides_to_speech(slides, doc_freq, stream):
+    """For each slide, find the densest window of speech that covers its distinctive
+    (idf-weighted) tokens. Returns candidates {slide, png, match_start, match_end,
+    score, matched} for slides read aloud above threshold."""
+    N = max(1, len(slides))
+
+    def idf(t):
+        df = doc_freq.get(t, 0)
+        if df <= 0 or df >= N:      # unknown, or on every slide -> no discriminative value
+            return 0.0
+        return math.log(N / df)
+
+    win = int(TEXT_WIN_MAX_S * FPS)
+    cands = []
+    for sl in slides:
+        weights = {t: idf(t) for t in set(sl["tokens"])}
+        weights = {t: w for t, w in weights.items() if w > 0}
+        if len(weights) < TEXT_MIN_TOKENS:
+            continue                # text-poor / non-distinctive slide -> no text trigger
+        # signature = top-K most distinctive tokens, so a speaker reading the key phrases
+        # of a text-DENSE slide still scores high (coverage over all 70 tokens never would).
+        weights = dict(sorted(weights.items(), key=lambda kv: -kv[1])[:TEXT_KEY_TOKENS])
+        total_w = sum(weights.values())
+        if total_w <= 0:
+            continue
+        hits = sorted((sf, t) for (t, sf) in stream if t in weights)
+        if len(hits) < TEXT_MIN_TOKENS:
+            continue
+        best = None                 # ((coverage, -start), start, end, matched)
+        L = 0
+        for R in range(len(hits)):
+            while hits[R][0] - hits[L][0] > win:
+                L += 1
+            matched = {t for (_, t) in hits[L:R + 1]}
+            cov = sum(weights[t] for t in matched) / total_w
+            if len(matched) >= TEXT_MIN_TOKENS and cov >= TEXT_MIN_COVERAGE:
+                start, end = hits[L][0], hits[R][0]
+                key = (cov, -start)
+                if best is None or key > best[0]:
+                    best = (key, start, end, set(matched))
+        if best:
+            _, start, end, matched = best
+            cands.append({"slide": sl["n"], "png": sl["png"],
+                          "match_start": int(start), "match_end": int(end),
+                          "score": round(best[0][0], 3), "matched": sorted(matched)})
+    cands.sort(key=lambda c: c["match_start"])
+    return cands
+
+
+def build_text_cutaways(cands, words):
+    """Turn transcript-match candidates into cutaways using the same timing rules as
+    the screen pass (start snapped to speech; duration clamp(8s, 0.3s x words, 25s))."""
+    out = []
+    for c in cands:
+        s, e = c["match_start"], c["match_end"]
+        start = snap_to_speech(words, s) if words else s
+        if start > e:
+            start = s
+        n_words = len(words_between(words, s, max(e, s + 1)))
+        dur = int(min(CAP_S * FPS, max(FLOOR_S * FPS, WORDS_RATE_S * n_words * FPS)))
+        out.append({
+            "slide": c["slide"], "png": c["png"],
+            "inliers": None, "confident": True,
+            "seg_start": s, "seg_end": e, "start_frame": int(start),
+            "duration_frames": dur, "duration_s": round(dur / FPS, 1),
+            "words": n_words, "cue": False, "ordinal_outlier": False, "top3": [],
+            "source": "transcript", "text_score": c["score"],
+            "matched_tokens": c["matched"], "cross_validated": False,
+            "text_corrected": False,
+        })
+    return out
+
+
+def _priority(c):
+    """Overlap tie-break: text-backed placements beat screen-only; confident beats not."""
+    if c["source"] in ("both", "transcript"):
+        return 3
+    return 2 if c.get("confident") else 1
+
+
+def _resolve_overlaps(cutaways):
+    """One V3 track can't stack stills: where two cutaways overlap in time, trim the
+    lower-priority earlier one to give way (drop it if trimming leaves < MIN_KEEP_S)."""
+    min_keep = int(MIN_KEEP_S * FPS)
+    kept = []
+    for c in sorted(cutaways, key=lambda x: (x["start_frame"], -_priority(x))):
+        drop_c = False
+        while kept:
+            prev = kept[-1]
+            prev_end = prev["start_frame"] + prev["duration_frames"]
+            if c["start_frame"] >= prev_end:
+                break                                # no overlap with last kept
+            if _priority(c) > _priority(prev):
+                new_dur = c["start_frame"] - prev["start_frame"]
+                if new_dur >= min_keep:
+                    prev["duration_frames"] = new_dur
+                    prev["duration_s"] = round(new_dur / FPS, 1)
+                    break
+                kept.pop()                            # prev too short after trim -> drop, recheck
+                continue
+            drop_c = True                             # keep prev, drop lower/equal-priority c
+            break
+        if not drop_c:
+            kept.append(c)
+    return kept
+
+
+def merge_sources(screen, text):
+    """Reconcile screen (ORB) and transcript placements. Text overlapping a screen
+    cutaway: same slide -> cross-validate; different slide -> text identity wins
+    (relabel). Text with no screen overlap -> add it (projector missed / never on
+    screen). Returns (resolved_cutaways, added_transcript_only)."""
+    pad = int(MERGE_PAD_S * FPS)
+    used = [False] * len(text)
+    for sc in screen:
+        a0, a1 = sc["seg_start"], sc["seg_end"]
+        best_i, best_ov = -1, 0
+        for i, tc in enumerate(text):
+            if used[i]:
+                continue
+            b0, b1 = tc["seg_start"], tc["seg_end"]
+            if a0 <= b1 + pad and b0 <= a1 + pad:            # overlap within pad
+                ov = min(a1, b1) - max(a0, b0)
+                if best_i < 0 or ov > best_ov:
+                    best_i, best_ov = i, ov
+        if best_i < 0:
+            continue
+        tc = text[best_i]
+        used[best_i] = True
+        sc["source"] = "both"
+        sc["text_score"] = tc["text_score"]
+        sc["matched_tokens"] = tc["matched_tokens"]
+        sc["confident"] = True
+        if sc["slide"] == tc["slide"]:
+            sc["cross_validated"] = True
+        else:                                             # text identity wins over ORB
+            sc["text_corrected"] = True
+            sc["orig_slide"] = sc["slide"]
+            sc["slide"] = tc["slide"]
+            sc["png"] = tc["png"]
+    added = [tc for i, tc in enumerate(text) if not used[i]]
+    merged = _resolve_overlaps(list(screen) + added)
+    return merged, added
 
 
 def _next_file_id(seq):
@@ -522,6 +710,8 @@ def main():
     ap.add_argument("--input",      default=str(OUTPUT_DIR / "04_angles.xml"))
     ap.add_argument("--slides",     default=str(OUTPUT_DIR / "slides" / "Tallier_Communication_Marche_avril2026"))
     ap.add_argument("--transcript", default=str(OUTPUT_DIR / "04_transcript.json"))
+    ap.add_argument("--slide-text", default=str(OUTPUT_DIR / "04_slide_text.json"),
+                    help="Per-slide cleaned text (slide_to_text.py) for the read-aloud trigger")
     ap.add_argument("--output",     default=str(OUTPUT_DIR / "05_slides.xml"))
     ap.add_argument("--report",     default=str(OUTPUT_DIR / "05_slides_report.json"))
     ap.add_argument("--screen-quad", default=DEFAULT_QUAD,
@@ -574,6 +764,26 @@ def main():
     if not words:
         print("      [WARN] no transcript words — duration uses floor, no speech-snap")
     cutaways, skipped = build_cutaways(idsegs, words)
+
+    # transcript-match pass (independent trigger): place / confirm slides the speaker
+    # reads aloud, then merge with the screen-based cutaways.
+    slide_text_path = Path(args.slide_text)
+    slides_txt, doc_freq = load_slide_text(slide_text_path)
+    text_added = []
+    if slides_txt and words:
+        stream = transcript_token_stream(words)
+        cands = match_slides_to_speech(slides_txt, doc_freq, stream)
+        text_cuts = build_text_cutaways(cands, words)
+        cutaways, text_added = merge_sources(cutaways, text_cuts)
+        flag_ordinal_outliers([c for c in cutaways if c["png"] is not None])
+        n_xval = sum(1 for c in cutaways if c["cross_validated"])
+        n_corr = sum(1 for c in cutaways if c["text_corrected"])
+        print(f"      transcript-match: {len(cands)} slide read(s) -> "
+              f"{len(text_added)} new placement(s), {n_xval} cross-validated, {n_corr} relabelled")
+    elif not slides_txt:
+        print(f"      [WARN] no slide-text ({slide_text_path.name}) — screen-only. "
+              f"Run tools/slide_to_text.py to enable the read-aloud trigger.")
+
     placed = [c for c in cutaways if c["png"] is not None]
     confident = [c for c in placed if c["confident"]]
     print(f"      {len(placed)} cutaways ({len(confident)} confident), "
@@ -590,7 +800,11 @@ def main():
         "source": str(input_path), "slides": str(slides_dir),
         "transcript_words": len(words), "sample_fps": args.sample_fps,
         "screen_quad": args.screen_quad,
+        "slide_text": str(slide_text_path), "slide_text_loaded": bool(slides_txt),
         "n_cutaways": n_emit, "n_confident": len(confident),
+        "n_transcript_only": sum(1 for c in placed if c["source"] == "transcript"),
+        "n_cross_validated": sum(1 for c in placed if c["cross_validated"]),
+        "n_text_corrected": sum(1 for c in placed if c["text_corrected"]),
         "cutaways": cutaways, "skipped_short_dwell": skipped,
         "unplaced_deck_slides": [s["n"] for s in manifest["slides"] if s["n"] not in placed_ids],
         "low_confidence": [c["slide"] for c in placed if not c["confident"]],
@@ -601,7 +815,8 @@ def main():
                                  encoding="utf-8")
     print(f"[OK] Written: {output_path}")
     print(f"[OK] Written: {args.report}")
-    print(f"     placed {n_emit} slides on V3; unplaced deck slides: "
+    print(f"     placed {n_emit} slides on V3 (transcript-only: {report['n_transcript_only']}, "
+          f"relabelled by text: {report['n_text_corrected']}); unplaced deck slides: "
           f"{len(report['unplaced_deck_slides'])}; low-confidence: {len(report['low_confidence'])}; "
           f"ordinal-outliers (likely mislabels): {len(report['ordinal_outliers'])}")
 

@@ -15,6 +15,9 @@ OUTPUT/
 # Downloaded model weights (fetched on demand by tools/fetch_models.py)
 tools/models/
 
+# Local Tesseract language data (fra.traineddata; fetched on demand, see workflows/slide_to_text.md)
+.tessdata/
+
 # Python
 __pycache__/
 *.pyc
