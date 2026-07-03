@@ -8,6 +8,17 @@ is OUT of MAIN's frame — cutting ~1s early and snapping each cut to the neares
 pause. The speaker merely turning to his slides is still "present" → we stay on
 MAIN (that's the whole point of switching from face- to person-detection).
 
+This is the SINGLE ARBITER of MAIN-vs-DIV. Three window-sources contribute
+candidate DIV windows that are unioned and reconciled (snap → merge → min-shot)
+exactly once, so the rules can't fight each other:
+  1. presence absence (above);
+  2. jump-cut coverage — a DIV window whose LEADING EDGE sits on each silence
+     splice (from remove_silence's *.cuts.json sidecar), so MAIN→DIV lands on the
+     jump and neither camera's discontinuity is visible;
+  3. pacing — break any MAIN stretch longer than --max-main with a DIV cutaway
+     (any time on DIV resets the monotony clock, so pacing fires mainly in long
+     fluent monologue).
+
 Mechanic: MAIN (V2) is the top video track, so to reveal DIV (V1) for a window
 [s, e] we split + DISABLE MAIN's clip across it (DIV underneath shows through).
 We ONLY ever disable the MAIN video track — never DIV, never audio, never all
@@ -140,35 +151,65 @@ def _snap(value: int, points: list, tol: int) -> int:
     return nearest if abs(nearest - value) <= tol else value
 
 
-def shape_windows(runs: list, edit_points: list, timeline_end: int,
-                  pre_frames: int, post_frames: int,
-                  snap_tol: int, min_frames: int) -> list:
-    """Apply pre/post-roll, snap-to-pause, merge, and the min-shot floor."""
-    # 1) pre/post-roll (clamped)
+def _roll(runs: list, timeline_end: int,
+          pre_frames: int, post_frames: int) -> list:
+    """Pre/post-roll presence runs (clamped). Covers are NOT rolled — their
+    leading edge must stay exactly on the splice — so this is presence-only."""
     rolled = []
     for s, e in runs:
         s = max(0, s - pre_frames)
         e = min(timeline_end, e + post_frames)
         if e > s:
             rolled.append([s, e])
+    return rolled
 
-    # 2) snap each boundary to the nearest pause
-    for w in rolled:
+
+def cover_windows(splices: list, timeline_end: int,
+                  hold_frames: int, min_removed_frames: int) -> list:
+    """Jump-cut coverage (source 2). For each silence splice, a DIV window whose
+    LEADING EDGE is exactly the splice frame F: we show pre-splice MAIN then
+    post-splice DIV, so MAIN→DIV happens on the jump and neither camera's
+    discontinuity is visible. `hold_frames` is how long to hold DIV before
+    returning to MAIN (merge/min-shot consolidate clustered splices)."""
+    wins = []
+    if hold_frames <= 0:
+        return wins
+    for sp in splices:
+        f = int(sp.get("timeline_frame", -1))
+        if sp.get("removed_frames", 0) < min_removed_frames:
+            continue
+        if not (0 <= f < timeline_end):
+            continue
+        e = min(timeline_end, f + hold_frames)
+        if e > f:
+            wins.append((f, e))
+    return wins
+
+
+def _reconcile(windows: list, edit_points: list, timeline_end: int,
+               snap_tol: int, min_frames: int) -> list:
+    """Snap each boundary to a pause, merge overlaps, enforce the min-shot floor,
+    absorb head/tail slivers, drop sub-min windows. Shared by every source so the
+    final MAIN/DIV map is computed in one place."""
+    wins = [[int(s), int(e)] for s, e in windows if int(e) > int(s)]
+
+    # snap each boundary to the nearest pause
+    for w in wins:
         w[0] = _snap(w[0], edit_points, snap_tol)
         w[1] = _snap(w[1], edit_points, snap_tol)
         if w[1] <= w[0]:                       # snapped onto itself — undo the end snap
             w[1] = min(timeline_end, w[0] + 1)
 
-    # 3) merge overlapping / touching windows
-    rolled.sort()
+    # merge overlapping / touching windows
+    wins.sort()
     merged = []
-    for s, e in rolled:
+    for s, e in wins:
         if merged and s <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], e)
         else:
             merged.append([s, e])
 
-    # 4) min-shot: merge windows separated by a sub-min MAIN gap
+    # min-shot: merge windows separated by a sub-min MAIN gap (anti-ping-pong)
     floored = []
     for w in merged:
         if floored and (w[0] - floored[-1][1]) < min_frames:
@@ -176,15 +217,77 @@ def shape_windows(runs: list, edit_points: list, timeline_end: int,
         else:
             floored.append(w)
 
-    # 5) absorb sub-min MAIN slivers at the head/tail
+    # absorb sub-min MAIN slivers at the head/tail
     if floored:
         if floored[0][0] < min_frames:
             floored[0][0] = 0
         if (timeline_end - floored[-1][1]) < min_frames:
             floored[-1][1] = timeline_end
 
-    # 6) drop any DIV window still shorter than the min shot
+    # drop any DIV window still shorter than the min shot
     return [(s, e) for s, e in floored if (e - s) >= min_frames]
+
+
+def _pace(windows: list, edit_points: list, pace_end: int,
+          max_main_frames: int, hold_frames: int, snap_tol: int,
+          min_frames: int) -> list:
+    """Pacing (source 3). Inject a DIV cutaway into any MAIN gap longer than
+    max_main_frames.
+
+    The cut goes at gap_start + max_main. If a pause falls in the snap_tol
+    window just BEFORE that deadline, snap back onto it (a motivated cut);
+    otherwise cut exactly on the deadline (a clean multicam cut on continuous
+    footage — no jump to hide, so it can land anywhere). We never snap PAST the
+    deadline, so no MAIN shot can exceed max_main.
+
+    `pace_end` is the MAIN-present extent (the max MAIN clipitem end): past it
+    MAIN is absent and DIV already shows, so there's nothing to break. Each
+    cutaway is >= min_frames so the caller's reconcile can't drop it (which would
+    reopen the gap). The caller must reconcile with snapping OFF, so this
+    function's deadline placement survives. Returns windows + the cutaways."""
+    if max_main_frames <= 0 or hold_frames <= 0:
+        return list(windows)
+
+    wins = sorted(tuple(w) for w in windows)
+
+    # MAIN gaps = [0, pace_end] minus the DIV windows
+    gaps, cursor = [], 0
+    for s, e in wins:
+        s2 = min(s, pace_end)
+        if s2 > cursor:
+            gaps.append((cursor, s2))
+        cursor = max(cursor, e)
+        if cursor >= pace_end:
+            break
+    if cursor < pace_end:
+        gaps.append((cursor, pace_end))
+
+    pacing = []
+    for (gs, ge) in gaps:
+        pos = gs
+        while (ge - pos) > max_main_frames:
+            cut = pos + max_main_frames
+            # snap back onto a pause that just happened — never past the deadline
+            cands = [p for p in edit_points if pos < p <= cut and cut - p <= snap_tol]
+            if cands:
+                cut = max(cands)
+            end = min(ge, cut + hold_frames)
+            if end - cut < min_frames:               # no room for a real shot
+                cut, end = ge - min_frames, ge       # park a min-shot cutaway at gap end
+                if cut <= pos:
+                    break
+            pacing.append((cut, end))
+            pos = end
+
+    return list(wins) + pacing
+
+
+def shape_windows(runs: list, edit_points: list, timeline_end: int,
+                  pre_frames: int, post_frames: int,
+                  snap_tol: int, min_frames: int) -> list:
+    """Presence-only path (kept for back-compat / tests): roll then reconcile."""
+    return _reconcile(_roll(runs, timeline_end, pre_frames, post_frames),
+                      edit_points, timeline_end, snap_tol, min_frames)
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +317,24 @@ def main():
                         help="Snap each cut to a pause within this distance (default 0.75)")
     parser.add_argument("--min-shot", type=float, default=1.0, metavar="s",
                         help="No MAIN or DIV shot shorter than this (default 1.0)")
+    # Source 2 — jump-cut coverage (hide silence splices behind DIV).
+    parser.add_argument("--cuts", default=None,
+                        help="Splice sidecar from remove_silence "
+                             "(default: <input stem>.cuts.json)")
+    parser.add_argument("--jumpcut-hold", type=float, default=1.5, metavar="s",
+                        help="Hold DIV this long after a covered splice "
+                             "(0 disables coverage; default 1.5)")
+    parser.add_argument("--jumpcut-min-removed", type=float, default=0.0, metavar="s",
+                        help="Only cover splices whose removed silence >= this "
+                             "(default 0.0 = cover all)")
+    # Source 3 — dynamic-montage pacing (break overly long MAIN stretches).
+    parser.add_argument("--max-main", type=float, default=30.0, metavar="s",
+                        help="Force a DIV cutaway in any MAIN stretch longer than "
+                             "this (0 disables pacing; default 30)")
+    parser.add_argument("--pacing-hold", type=float, default=3.0, metavar="s",
+                        help="Length of a forced pacing cutaway (default 3.0)")
+    parser.add_argument("--pacing-snap-tolerance", type=float, default=2.0, metavar="s",
+                        help="Snap a pacing cut to a nearby pause within this (default 2.0)")
     args = parser.parse_args()
 
     input_path    = Path(args.input)
@@ -225,7 +346,7 @@ def main():
     if not presence_path.exists():
         sys.exit(f"[ERROR] Presence signal not found: {presence_path} — run detect_framing.py first")
 
-    print(f"[1/4] Loading {input_path.name} + {presence_path.name}")
+    print(f"[1/5] Loading {input_path.name} + {presence_path.name}")
     tree = ET.parse(input_path)
     seq  = tree.getroot().find("sequence")
     if seq is None:
@@ -256,7 +377,17 @@ def main():
     print(f"      Presence: {len(samples)} samples, speaker present in "
           f"{n_present/len(samples):.0%}")
 
-    print("\n[2/4] Detecting absent runs (trigger="
+    # Source 2 input: the silence-splice sidecar remove_silence emits.
+    cuts_path = Path(args.cuts) if args.cuts else input_path.with_suffix(".cuts.json")
+    cuts_data = {}
+    if cuts_path.exists():
+        cuts_data = json.loads(cuts_path.read_text(encoding="utf-8"))
+        print(f"      Splices:  {cuts_path.name} "
+              f"({len(cuts_data.get('splices', []))} silence splices to cover)")
+    else:
+        print(f"      Splices:  none ({cuts_path.name} absent) — jump-cut coverage off")
+
+    print("\n[2/5] Detecting absent runs (trigger="
           f"{args.trigger}s, return={args.return_s}s)...")
     runs = detect_div_runs(
         samples, timeline_end,
@@ -265,19 +396,51 @@ def main():
     )
     print(f"      {len(runs)} qualified absent run(s)")
 
-    print(f"\n[3/4] Shaping DIV windows (pre-roll={args.pre_roll}s, "
-          f"post-roll={args.post_roll}s, snap<= {args.snap_tolerance}s, "
-          f"min-shot={args.min_shot}s)...")
-    windows = shape_windows(
-        runs, edit_points, timeline_end,
+    snap_tol   = round(args.snap_tolerance * FPS)
+    min_frames = round(args.min_shot * FPS)
+
+    print(f"\n[3/5] Shaping DIV windows: presence (pre-roll={args.pre_roll}s, "
+          f"post-roll={args.post_roll}s) + jump-cut coverage "
+          f"(hold={args.jumpcut_hold}s), snap<= {args.snap_tolerance}s, "
+          f"min-shot={args.min_shot}s ...")
+    presence_rolled = _roll(
+        runs, timeline_end,
         pre_frames=round(args.pre_roll * FPS),
         post_frames=round(args.post_roll * FPS),
-        snap_tol=round(args.snap_tolerance * FPS),
-        min_frames=round(args.min_shot * FPS),
     )
+    covers = cover_windows(
+        cuts_data.get("splices", []), timeline_end,
+        hold_frames=round(args.jumpcut_hold * FPS),
+        min_removed_frames=round(args.jumpcut_min_removed * FPS),
+    )
+    base = _reconcile(presence_rolled + [list(c) for c in covers],
+                      edit_points, timeline_end, snap_tol, min_frames)
+    print(f"      {len(runs)} presence + {len(covers)} jump-cut cover(s) "
+          f"-> {len(base)} DIV window(s) after merge/min-shot")
+
+    # MAIN-present extent: past the last MAIN clip, MAIN is absent and DIV
+    # already shows, so pacing must not try to break "MAIN" there.
+    main_end = max((int(it.find("end").text) for it in main_track.findall("clipitem")),
+                   default=timeline_end)
+
+    print(f"\n[4/5] Pacing: cut to DIV in any MAIN stretch > {args.max_main}s "
+          f"(pacing-hold={args.pacing_hold}s)...")
+    paced = _pace(
+        base, edit_points, main_end,
+        max_main_frames=round(args.max_main * FPS),
+        hold_frames=round(args.pacing_hold * FPS),
+        snap_tol=round(args.pacing_snap_tolerance * FPS),
+        min_frames=min_frames,
+    )
+    n_pacing = len(paced) - len(base)
+    # Reconcile with snapping OFF (snap_tol=0): base is already snapped and the
+    # pacing cuts are deadline-placed, so re-snapping could only push a MAIN shot
+    # back over --max-main. Merge / min-shot / drop-short still run.
+    windows = _reconcile(paced, edit_points, timeline_end, 0, min_frames)
+    print(f"      {n_pacing} pacing cutaway(s) injected -> {len(windows)} DIV window(s) final")
+
     div_frames = sum(e - s for s, e in windows)
-    print(f"      {len(windows)} DIV window(s) — "
-          f"{div_frames/FPS:.1f}s on DIV "
+    print(f"      {div_frames/FPS:.1f}s on DIV "
           f"({(div_frames/timeline_end if timeline_end else 0):.0%} of timeline)")
     for i, (s, e) in enumerate(windows[:15]):
         print(f"        [{i+1:2d}] {s/FPS:7.2f}s – {e/FPS:7.2f}s  ({(e-s)/FPS:.2f}s on DIV)")
@@ -291,7 +454,7 @@ def main():
         print(f"[OK] Written: {output_path}")
         return
 
-    print("\n[4/4] Disabling MAIN video across DIV windows...")
+    print("\n[5/5] Disabling MAIN video across DIV windows...")
     for (s, e) in windows:
         disable_span(seq, main_track, (s, e))
 

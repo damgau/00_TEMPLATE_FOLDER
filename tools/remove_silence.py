@@ -235,6 +235,48 @@ def detect_silence_frames(audio: np.ndarray, timeline_offset: int,
 
 
 # ---------------------------------------------------------------------------
+# Splice sidecar (consumed by switch_angles.py for jump-cut coverage)
+# ---------------------------------------------------------------------------
+
+def _cuts_sidecar_path(output_path: Path) -> Path:
+    """OUTPUT/03_silence.xml -> OUTPUT/03_silence.cuts.json"""
+    return output_path.with_suffix(".cuts.json")
+
+
+def write_cuts_sidecar(cuts: list, mode: str, source, output_path: Path) -> tuple:
+    """
+    Record WHERE silence was removed so switch_angles can hide each jump cut
+    behind a DIV cutaway. Splice frames are in OUTPUT (post-ripple) timeline
+    coordinates: ripple_cut shifts everything after a cut left by the cut's
+    length, so a splice originally at `start` lands at `start - (silence removed
+    before it)`.
+
+    Only `--mode cut` butts clips together into a visible jump; `--mode mute`
+    preserves length (disabled gaps, no jump), so it writes an empty splice list.
+    """
+    splices = []
+    if mode == "cut":
+        running = 0
+        for (start, end) in sorted(cuts):
+            splices.append({
+                "timeline_frame":  start - running,      # post-ripple position
+                "removed_frames":  end - start,
+                "removed_seconds": round((end - start) / FPS, 3),
+            })
+            running += (end - start)
+
+    path = _cuts_sidecar_path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "source":       str(source),
+        "mode":         mode,
+        "timeline_fps": FPS,
+        "splices":      splices,
+    }, indent=2), encoding="utf-8")
+    return path, len(splices)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -304,6 +346,9 @@ def main():
               f"({(e-s)/FPS:.2f}s)")
     if len(cuts) > 10:
         print(f"        ... and {len(cuts) - 10} more")
+
+    sidecar, n_splices = write_cuts_sidecar(cuts, args.mode, input_path, output_path)
+    print(f"      Splice sidecar: {sidecar.name} ({n_splices} splices)")
 
     if not cuts:
         print("  No silence detected — writing input through unchanged.")

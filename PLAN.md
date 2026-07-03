@@ -25,10 +25,10 @@ OUTPUT/01_create.xml
         ↓ sync_audios.py
 OUTPUT/02_sync.xml
         ↓ remove_silence.py
-OUTPUT/03_silence.xml
+OUTPUT/03_silence.xml + OUTPUT/03_silence.cuts.json   (sidecar: where each jump cut is)
         ↓ detect_framing.py    (CV: is the speaker present in MAIN's frame?)
 OUTPUT/main_presence.json
-        ↓ switch_angles.py     (hard-cut to DIV where speaker is absent; pre-roll + snap-to-pause; only MAIN video disabled)
+        ↓ switch_angles.py     (single arbiter: presence absence + jump-cut coverage + MAIN-too-long pacing → DIV; only MAIN video disabled)
 OUTPUT/04_angles.xml   ← final import into Premiere (review, disable bad takes)
 ```
 
@@ -106,8 +106,12 @@ DIV camera and lays the slides onto a new V3 track → `OUTPUT/05_slides.xml`. S
 5. Apply cuts to XML for ALL tracks simultaneously (both cameras, all audio tracks):
    - `--mode cut` (default): split clipitems, remove gap, shift all subsequent items left
    - `--mode mute`: split clipitems, set `<enabled>FALSE</enabled>` on removed segment
+6. **Emit the splice sidecar** `OUTPUT/03_silence.cuts.json`: for each `--mode cut` splice,
+   its **post-ripple** timeline frame (`start − silence removed before it`) plus the removed
+   length. `switch_angles` reads this to hide each jump cut behind a DIV cutaway. Mute mode
+   preserves length (no jump) → empty splice list.
 
-**Output:** `OUTPUT/03_silence.xml`
+**Output:** `OUTPUT/03_silence.xml` + `OUTPUT/03_silence.cuts.json` (splice sidecar)
 
 **CLI args:** `--input`, `--output`, `--mode [cut|mute]`, `--silence-threshold` (dBFS, default -40), `--silence-min-duration` (seconds, default 1.5), `--silence-padding` (seconds, default 0.3)
 
@@ -211,22 +215,39 @@ samples:[{timeline_frame, speaker_present}, …]}`. Weights are fetched on deman
 
 ## Stage 5 — `tools/switch_angles.py` (camera switching, part 2)
 
-**What it does:** Turns the presence signal into a multicam timeline: stays on MAIN, hard-cuts to DIV
-where the speaker is out of MAIN's frame, cutting ~1 s early and snapping to pauses. **Only ever disables
-MAIN video** — never DIV, never audio, never all tracks — so each switch stays covered by an enabled clip
-(one video track disabled = camera switch). Reveals DIV by splitting + disabling the MAIN clip
-via `timeline.disable_span(seq, main_video_track, (s, e))` (ADR-0001).
+**What it does:** The **single arbiter** of MAIN-vs-DIV. Three window-sources contribute candidate DIV
+windows that are unioned and reconciled (snap → merge → min-shot) in one place, then MAIN video is
+disabled per final window:
+1. **presence absence** — cut to DIV where the speaker is out of MAIN's frame (cut ~1 s early, snap to a pause);
+2. **jump-cut coverage** — a DIV window whose *leading edge sits exactly on each silence splice*
+   (from `03_silence.cuts.json`), so MAIN→DIV lands on the jump and neither camera's discontinuity is
+   visible (both cameras were rippled, so DIV also jumps — the wide angle just hides it, and cutting on
+   the splice absorbs it entirely);
+3. **pacing** — break any MAIN shot longer than `--max-main` with a DIV cutaway (any time on DIV resets
+   the monotony clock, so pacing fires mainly in long fluent monologue).
 
-**Decision logic (order matters):** presence signal → **trigger** filter (absence ≥ `--trigger` s qualifies
-a run; presence ≥ `--return` s ends it) → **pre/post-roll** (`--pre-roll` 1.0, `--post-roll` 0.75) → **snap**
-each boundary to the nearest MAIN edit point (silence cut) within `--snap-tolerance` (0.75) → **merge**
-overlaps → enforce **`--min-shot`** 1.0 s (merge windows separated by a sub-1 s MAIN gap) → split-and-
-disable MAIN per window.
+**Only ever disables MAIN video** — never DIV, never audio, never all tracks — so each switch stays
+covered by an enabled clip (one video track disabled = camera switch), via
+`timeline.disable_span(seq, main_video_track, (s, e))` (ADR-0001).
+
+**Decision logic (order matters):**
+- *presence*: signal → **trigger** filter (absence ≥ `--trigger` s qualifies a run; presence ≥ `--return` s
+  ends it) → **pre/post-roll** (`--pre-roll` 1.0, `--post-roll` 0.75);
+- *jump-cut coverage*: for each splice with removed silence ≥ `--jumpcut-min-removed` (default 0 = cover
+  all), a window `[splice, splice + --jumpcut-hold]` (1.5 s), leading edge un-rolled;
+- **reconcile** the union: snap boundaries to the nearest pause within `--snap-tolerance` (0.75) → merge
+  overlaps → enforce `--min-shot` 1.0 s (consolidates clustered splices, prevents ping-pong);
+- *pacing*: walk MAIN gaps within the MAIN-present extent; any gap > `--max-main` (30 s) gets a cutaway
+  at the deadline, snapped **back** onto a pause within `--pacing-snap-tolerance` (2.0) if one just
+  happened (else a clean multicam cut on continuous footage), held `--pacing-hold` (3.0);
+- re-reconcile (merge/min-shot only, **no re-snap**, so deadlines survive) → split-and-disable MAIN per window.
 
 **Output:** `OUTPUT/04_angles.xml` (same `<duration>` as `03_silence.xml` — disable-only, no ripple).
 
-**CLI:** `--input`, `--presence`, `--output`, `--trigger`, `--return`, `--pre-roll`, `--post-roll`,
-`--snap-tolerance`, `--min-shot`.
+**CLI:** `--input`, `--presence`, `--cuts` (splice sidecar), `--output`, `--trigger`, `--return`,
+`--pre-roll`, `--post-roll`, `--snap-tolerance`, `--min-shot`, `--jumpcut-hold`, `--jumpcut-min-removed`,
+`--max-main`, `--pacing-hold`, `--pacing-snap-tolerance`. Set `--max-main 0` + `--jumpcut-hold 0` (or run
+with no sidecar) to reproduce the pre-coverage presence-only behavior.
 
 **Workflow:** `workflows/switch_angles.md`. **Test:** `tools/test_switch_angles.py`.
 
@@ -278,4 +299,8 @@ Note: `opencv-python` 4.13 confirmed importing on the project's Python 3.14.
 2. Run `sync_audios.py` → open `OUTPUT/02_sync.xml`, scrub timeline, confirm clap/transient aligns across cameras
 3. Run `remove_silence.py` → open `OUTPUT/03_silence.xml`, confirm dead air is gone, speech is unclipped
 4. Run `detect_framing.py` → check `OUTPUT/main_presence.json`: printed speaker-present % and longest absent stretch match what you know of the footage
-5. Run `switch_angles.py` → open `OUTPUT/04_angles.xml` (same length as `03`), confirm it holds on MAIN and cuts to DIV ~1 s before the speaker leaves frame (on a pause), no shot < 1 s; review and disable bad takes in Premiere
+5. Run `switch_angles.py` → open `OUTPUT/04_angles.xml` (same length as `03`), confirm: it holds on MAIN
+   and cuts to DIV ~1 s before the speaker leaves frame; each silence splice is a clean angle change
+   (pre-splice MAIN → post-splice DIV, no visible pop); long fluent monologues get a DIV cutaway ≈ every
+   `--max-main`; no MAIN shot > `--max-main`, no shot < `--min-shot`; only MAIN video disabled. Review and
+   disable bad takes in Premiere. (Regression: `tools/test_switch_angles.py`, `tools/test_remove_silence_sidecar.py`.)

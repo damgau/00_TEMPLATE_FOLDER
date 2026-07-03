@@ -1,10 +1,11 @@
-# Workflow: Stages 4–5 — Presence-Aware Camera-Angle Switching
+# Workflow: Stages 4–5 — Content-Aware Camera-Angle Switching
 
-Stay on the MAIN shot, and cut to the DIV (clean safety) angle only where the **speaker is
-physically out of MAIN's frame** (walked off / leaned out / fully occluded) — cutting ~1 s early
-and snapping each cut to the nearest pause. Two tools: a CV pass (`detect_framing`) that asks "is
-the speaker present in MAIN?", and an XML pass (`switch_angles`) that turns that signal into a
-multicam timeline.
+Stay on the MAIN shot and cut to the DIV (clean safety) angle for three reasons, all decided by one
+arbiter (`switch_angles`) so they never fight: (1) the **speaker is physically out of MAIN's frame**
+(walked off / leaned out / fully occluded); (2) a **silence splice** would otherwise show as a jump
+cut on MAIN; (3) MAIN has been held **too long** and the montage needs variety. Two tools: a CV pass
+(`detect_framing`) that asks "is the speaker present in MAIN?", and an XML pass (`switch_angles`) that
+unions those three window-sources into one multicam timeline.
 
 > **Why presence, not face?** This stage originally cut to DIV whenever **no face** was found on
 > MAIN. That over-fired badly: the speaker constantly turns to his slides — face gone, but he's a
@@ -18,16 +19,17 @@ multicam timeline.
 ## Objective
 
 Produce `OUTPUT/04_angles.xml` — `OUTPUT/03_silence.xml` with the **MAIN video track split and
-disabled** across every span where the speaker is absent from MAIN, so the DIV angle shows
-through. **Timeline length is unchanged** (success = same `<duration>` as `03_silence.xml`). Only
+disabled** across every DIV window (speaker absent, jump-cut coverage, or pacing), so the DIV angle
+shows through. **Timeline length is unchanged** (success = same `<duration>` as `03_silence.xml`). Only
 the MAIN *video* track is ever disabled — never DIV, never audio — so the switches stay reversible in
-review and survive a Premiere re-export (and remain separable from any future dead-air
-removal pass).
+review and survive a Premiere re-export (and remain separable from any future dead-air removal pass).
 
 ## Required Inputs
 
 - `OUTPUT/03_silence.xml` — Stage 3 output, run in **cut mode** (the default) so both video tracks
   fully cover the timeline and the clip boundaries are the real edit points/pauses.
+- `OUTPUT/03_silence.cuts.json` — Stage 3 splice sidecar (post-ripple frame + removed length per
+  silence cut); consumed by `switch_angles` for jump-cut coverage. If absent, coverage is skipped.
 - `INPUT/MAIN CAM/VIDEO/` + `CLIP/` — P2 video MXFs + chain metadata for the CV pass.
 - `OUTPUT/main_presence.json` — produced by `detect_framing.py` (Stage 4); consumed by
   `switch_angles.py` (Stage 5).
@@ -41,10 +43,14 @@ removal pass).
   `cv2.dnn`**, and writes the per-sample `speaker_present` signal. Reuses
   `remove_silence._resolve_p2_chain`; handles both FCP-XML file-reference styles (pathurl-per-clip
   and Premiere's `<file id>` dedup).
-- `tools/switch_angles.py` — debounces the absence signal into DIV windows (pre-roll + snap + min
-  shot) and applies the split-and-disable. Reuses `timeline.disable_span` (the camera-switch seam).
+- `tools/switch_angles.py` — the **single arbiter**. Builds candidate DIV windows from three sources
+  (presence absence → pre/post-roll; jump-cut coverage → a window whose leading edge sits on each
+  silence splice; pacing → a cutaway in any MAIN shot longer than `--max-main`), unions and reconciles
+  them (snap → merge → min-shot) in one place, then applies the split-and-disable. Reuses
+  `timeline.disable_span` (the camera-switch seam).
 - `tools/fetch_models.py` — on-demand download of the (gitignored) MobileNet-SSD weights.
-- `tools/test_switch_angles.py` — invariant regression test (no video needed).
+- `tools/test_switch_angles.py` — invariant regression test for the arbiter (no video needed).
+- `tools/test_remove_silence_sidecar.py` — pins the splice-sidecar formula against the real ripple.
 
 ## Steps
 
@@ -52,11 +58,14 @@ removal pass).
 2. **Stage 4:** `python tools/detect_framing.py`. First a slice for a sanity check
    (`--end 120` or `--max-frames 200`), then the full run. Review the printed
    "speaker present X %" and "longest absent run". (Model auto-downloads on first run.)
-3. **Stage 5:** `python tools/switch_angles.py`. Review the printed DIV windows (timestamps +
-   each duration + total DIV %). Runs autonomously and writes `OUTPUT/04_angles.xml`.
-4. Import `OUTPUT/04_angles.xml` into a fresh Premiere project. Scrub and confirm it holds on
-   MAIN, cuts to DIV ~1 s before the speaker leaves frame (on a pause, not mid-syllable), returns
-   cleanly, no shot < 1 s, audio continuous.
+3. **Stage 5:** `python tools/switch_angles.py`. Review the printed breakdown — presence runs +
+   jump-cut covers → base map, then pacing cutaways → final windows (timestamps + each duration +
+   total DIV %). Runs autonomously and writes `OUTPUT/04_angles.xml`.
+4. Import `OUTPUT/04_angles.xml` into a fresh Premiere project. Scrub and confirm: it holds on MAIN;
+   cuts to DIV ~1 s before the speaker leaves frame (on a pause, not mid-syllable); each silence
+   splice is a clean angle change (pre-splice MAIN → post-splice DIV, no visible pop); long fluent
+   monologues get a DIV cutaway ≈ every `--max-main`; no MAIN shot > `--max-main`, no shot <
+   `--min-shot`; audio continuous.
 5. Review/correct in Premiere (re-enable a wrong DIV cut, add one the detector missed). That
    reviewed timeline is the final deliverable.
 
@@ -68,11 +77,21 @@ Knobs: `--conf` (min person-detection confidence, default 0.5; lower → more "p
 
 ### Tuning (Stage 5 switching)
 
-`--trigger` / `--return` (debounce: how long absence/return must persist), `--pre-roll` /
+*Presence:* `--trigger` / `--return` (debounce: how long absence/return must persist), `--pre-roll` /
 `--post-roll` (lead in/out), `--snap-tolerance` (how far a cut may move to land on a pause),
-`--min-shot` (shortest allowed MAIN or DIV shot). The defaults
-(`trigger=return=1.0`, `pre-roll=1.0`, `post-roll=0.75`, `snap=0.75`, `min-shot=1.0`) were
-validated on a stress-test conference (see Edge Cases) and are MAIN-biased.
+`--min-shot` (shortest allowed MAIN or DIV shot). Defaults `trigger=return=1.0`, `pre-roll=1.0`,
+`post-roll=0.75`, `snap=0.75`, `min-shot=1.0` — validated on a stress-test conference, MAIN-biased.
+
+*Jump-cut coverage:* `--jumpcut-hold` (DIV hold after a covered splice, default 1.5; `0` disables
+coverage), `--jumpcut-min-removed` (only cover splices whose removed silence ≥ this, default 0 = cover
+all — raise it to leave tiny, near-invisible jumps on MAIN). Also `--cuts` to point at a non-default
+sidecar. Clustered splices auto-consolidate into one DIV stretch via merge + `--min-shot`.
+
+*Pacing:* `--max-main` (break any MAIN shot longer than this, default 30; `0` disables pacing),
+`--pacing-hold` (cutaway length, default 3.0), `--pacing-snap-tolerance` (snap the cut *back* onto a
+pause within this, default 2.0; never past the deadline, so MAIN never exceeds `--max-main`). Any time
+on DIV — presence or a coverage flash — resets the monotony clock, so pacing fires mainly in long
+fluent monologue. **Reproduce the old presence-only edit** with `--max-main 0 --jumpcut-hold 0`.
 
 ## Expected Outputs
 
@@ -112,9 +131,26 @@ validated on a stress-test conference (see Edge Cases) and are MAIN-biased.
 - **Runtime.** Stage 4 pipes one ffmpeg decode per MAIN clip segment; raw-pipe + DNN is far faster
   than the old Haar+JPEG path. The signal is cached to JSON so Stage 5 thresholds can be re-tuned
   without re-running CV.
+- **Jump-cut coverage hides, doesn't erase.** Both cameras were rippled at each splice, so DIV jumps
+  in time there too — the wide angle just hides it. Cutting MAIN→DIV *exactly on the splice* (the
+  cover window's leading edge) absorbs it: you see pre-splice MAIN then post-splice DIV, an ordinary
+  angle change with no visible pop. Residual wide-DIV jumps only appear for extra splices that fall
+  *inside* a hold — rare with the short default.
+- **Pacing respects MAIN's real extent.** MAIN often ends a few seconds before the sequence (sync /
+  camera stop); past its last clip MAIN is absent and DIV already shows, so pacing measures MAIN shots
+  only up to that extent and never wastes a cutaway in the tail. It also snaps *back* only and the
+  post-pacing reconcile does **not** re-snap, so no MAIN shot can drift over `--max-main`.
 - **Frame rate hardcoded to 25 fps**; UTF-8 stdout forced for accented console output.
 
 ## Changelog
+
+- 2026-07-03 — **`switch_angles` became the single arbiter of MAIN-vs-DIV.** Added two window-sources
+  beside presence: **jump-cut coverage** (leading edge on each silence splice, from the new
+  `remove_silence` `03_silence.cuts.json` sidecar) and **MAIN-too-long pacing** (`--max-main`,
+  `--pacing-hold`, `--pacing-snap-tolerance`). All three are unioned and reconciled once, so they can't
+  conflict. New knobs `--cuts`, `--jumpcut-hold`, `--jumpcut-min-removed`. Disable-only / same-duration
+  invariants unchanged; `--max-main 0 --jumpcut-hold 0` reproduces the prior presence-only output
+  byte-for-byte. Pinned by `tools/test_switch_angles.py` + `tools/test_remove_silence_sidecar.py`.
 
 - 2026-06-19 — **Re-based the trigger on speaker *presence* (MobileNet-SSD person detection),
   replacing the over-firing "no face on MAIN" rule.** Switched frame decode to raw-pipe→numpy

@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from switch_angles import (
     FPS, detect_div_runs, shape_windows, _find_video_track,
     _edit_points, _timeline_end,
+    cover_windows, _reconcile, _pace, _roll,
 )
 from timeline import disable_span
 
@@ -150,6 +151,67 @@ def main():
     check(f"timeline duration unchanged ({TL_END})", _timeline_end(seq) == TL_END)
     check("every frame still covered by an enabled clip (multicam-safe)",
           _coverage(div_tr, True) == [(0, TL_END)])
+
+    # -----------------------------------------------------------------------
+    # Source 2 — jump-cut coverage (pure-function checks, no XML needed)
+    # -----------------------------------------------------------------------
+    TL = 10000
+    HOLD = round(1.5 * FPS)                       # 38 frames
+    splices = [{"timeline_frame": 1000, "removed_frames": 50},
+               {"timeline_frame": 1500, "removed_frames": 50},
+               {"timeline_frame": 5000, "removed_frames": 10}]
+
+    cov = cover_windows(splices, TL, hold_frames=HOLD, min_removed_frames=0)
+    check("cover leading edges sit exactly on the splices",
+          [s for s, e in cov] == [1000, 1500, 5000])
+    check("cover hold length applied", all((e - s) == HOLD for s, e in cov))
+    check("coverage off when hold=0",
+          cover_windows(splices, TL, hold_frames=0, min_removed_frames=0) == [])
+    check("--jumpcut-min-removed filters small jumps",
+          [s for s, e in cover_windows(splices, TL, HOLD, min_removed_frames=25)]
+          == [1000, 1500])
+
+    # clustered splices merge into ONE DIV stretch (anti-ping-pong via min-shot)
+    cluster = [{"timeline_frame": 1000, "removed_frames": 50},
+               {"timeline_frame": 1020, "removed_frames": 50}]
+    cov_cl = cover_windows(cluster, TL, hold_frames=HOLD, min_removed_frames=0)
+    merged = _reconcile([list(c) for c in cov_cl], [], TL,
+                        snap_tol=0, min_frames=round(1.0 * FPS))
+    check("clustered splices merge into one DIV stretch", len(merged) == 1)
+
+    # -----------------------------------------------------------------------
+    # Source 3 — pacing (break long MAIN gaps; any DIV resets the clock)
+    # -----------------------------------------------------------------------
+    MAXM, PH, MINF = 2500, 75, round(1.0 * FPS)    # max-main 100s, hold 3s
+    paced = _pace([], [], TL, MAXM, PH, snap_tol=0, min_frames=MINF)
+    paced = _reconcile(paced, [], TL, snap_tol=0, min_frames=MINF)
+    # no remaining MAIN stretch may exceed max-main
+    gaps, cur = [], 0
+    for s, e in paced:
+        gaps.append(s - cur); cur = e
+    gaps.append(TL - cur)
+    check("pacing leaves no MAIN stretch longer than --max-main",
+          bool(paced) and max(gaps) <= MAXM)
+    check("pacing off when --max-main=0",
+          _pace([(100, 200)], [], TL, 0, PH, 0, MINF) == [(100, 200)])
+
+    # any DIV resets the monotony clock: first pacing cut is measured AFTER the
+    # existing DIV window, not from t=0
+    after = _pace([(0, 3000)], [], TL, MAXM, PH, snap_tol=0, min_frames=MINF)
+    injected = [w for w in after if w != (0, 3000)]
+    check("pacing measures the gap after a DIV window (timer reset by any DIV)",
+          bool(injected) and injected[0][0] == 3000 + MAXM)
+
+    # pace_end clamps to the MAIN-present extent: no cutaway is placed past it
+    clamped = _pace([], [], 2400, MAXM, PH, snap_tol=0, min_frames=MINF)
+    check("pacing places nothing past pace_end (MAIN-absent tail)", clamped == [])
+
+    # snap BACK onto a pause just before the deadline; never snap past it (that
+    # would push MAIN over --max-main), so a forward pause is ignored
+    back = _pace([], [2480], TL, MAXM, PH, snap_tol=25, min_frames=MINF)
+    fwd  = _pace([], [2520], TL, MAXM, PH, snap_tol=25, min_frames=MINF)
+    check("pacing snaps back onto a recent pause", back[0][0] == 2480)
+    check("pacing ignores a forward pause (keeps MAIN <= max-main)", fwd[0][0] == 2500)
 
     if failures:
         print(f"\n{len(failures)} test(s) FAILED.")
