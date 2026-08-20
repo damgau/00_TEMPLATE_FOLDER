@@ -64,7 +64,7 @@ from create_xml import pathurl, _rate, _logginginfo, _colorinfo, TICKS_PER_FRAME
 from timeline import _next_id
 from ffbin import ffmpeg
 from progress import ProgressReporter
-from slide_to_text import tokenize
+from slide_to_text import tokenize, resolve_deck_dir
 
 BASE_DIR   = Path(__file__).parent.parent
 OUTPUT_DIR = BASE_DIR / "OUTPUT"
@@ -708,7 +708,9 @@ def emit_v3(seq, cutaways, slides_dir, assets_dir):
 def main():
     ap = argparse.ArgumentParser(description="Stage 5: place deck slides on V3, timed to the talk.")
     ap.add_argument("--input",      default=str(OUTPUT_DIR / "04_angles.xml"))
-    ap.add_argument("--slides",     default=str(OUTPUT_DIR / "slides" / "Tallier_Communication_Marche_avril2026"))
+    ap.add_argument("--slides",     default=None,
+                    help="Deck dir with manifest.json + PNGs "
+                         "(default: the sole deck under OUTPUT/slides/)")
     ap.add_argument("--transcript", default=str(OUTPUT_DIR / "04_transcript.json"))
     ap.add_argument("--slide-text", default=str(OUTPUT_DIR / "04_slide_text.json"),
                     help="Per-slide cleaned text (slide_to_text.py) for the read-aloud trigger")
@@ -724,7 +726,7 @@ def main():
     args = ap.parse_args()
 
     input_path  = Path(args.input)
-    slides_dir  = Path(args.slides)
+    slides_dir  = Path(args.slides) if args.slides else resolve_deck_dir()
     output_path = Path(args.output)
     if not input_path.exists():
         sys.exit(f"[ERROR] Input not found: {input_path}")

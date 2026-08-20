@@ -42,6 +42,8 @@ from matching (in place_slides) keeps both testable.
    ```
    python tools\slide_to_text.py
    ```
+   With no `--slides`, the tool auto-resolves the **sole** deck dir under `OUTPUT/slides/` (the slug
+   changes per talk, so there is no fixed default); it aborts with the deck list if several are present.
    (or `--source path\to\deck.pptx` when the original vector deck exists; `--slides`, `--output`, `--lang` to override).
 3. Sanity-check `OUTPUT/04_slide_text.json`: text-bearing slides have non-empty `tokens`; spot-check 2–3
    slides' `raw` against the PNG; `doc_freq` top entries are the template/common words (expected).

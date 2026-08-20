@@ -47,8 +47,30 @@ except (AttributeError, ValueError):
 
 BASE_DIR   = Path(__file__).parent.parent
 OUTPUT_DIR = BASE_DIR / "OUTPUT"
-DEFAULT_SLIDES = OUTPUT_DIR / "slides" / "Tallier_Communication_Marche_avril2026"
+SLIDES_ROOT    = OUTPUT_DIR / "slides"
 DEFAULT_OUTPUT = OUTPUT_DIR / "04_slide_text.json"
+
+
+def resolve_deck_dir(root=None):
+    """Auto-resolve the deck dir to use when --slides is omitted.
+
+    slides_to_tv.py writes OUTPUT/slides/<deck-slug>/{NNN.png, manifest.json}, one
+    level below OUTPUT/slides, and the slug changes per talk — so no fixed default
+    path can be right. Descend instead: take the sole deck under the root (the
+    normal case, one talk at a time). Exits with a usable message rather than
+    prompting; pass --slides explicitly when several decks are present.
+    """
+    root = Path(root) if root is not None else SLIDES_ROOT
+    if (root / "manifest.json").is_file():
+        return root                       # root already IS a deck dir
+    decks = sorted(d for d in root.iterdir()
+                   if d.is_dir() and (d / "manifest.json").is_file()) if root.is_dir() else []
+    if len(decks) == 1:
+        return decks[0]
+    if not decks:
+        sys.exit(f"[ERROR] No converted deck under {root} — run tools/slides_to_tv.py first.")
+    names = ", ".join(d.name for d in decks)
+    sys.exit(f"[ERROR] {len(decks)} decks under {root} ({names}); pass --slides <deck-dir>.")
 
 MIN_TOKEN_LEN = 3
 # Small French stopword set — high-frequency function words carry no slide identity.
@@ -182,18 +204,20 @@ def source_text_map(source: Path) -> dict:
 def main():
     ap = argparse.ArgumentParser(
         description="Extract + clean per-slide text (OCR or vector) for transcript matching.")
-    ap.add_argument("--slides", default=str(DEFAULT_SLIDES),
-                    help="Deck dir with manifest.json + PNGs")
+    ap.add_argument("--slides", default=None,
+                    help="Deck dir with manifest.json + PNGs "
+                         "(default: the sole deck under OUTPUT/slides/)")
     ap.add_argument("--source", default=None,
                     help="Optional .pdf/.pptx to pull exact vector text from instead of OCR")
     ap.add_argument("--output", default=str(DEFAULT_OUTPUT))
     ap.add_argument("--lang", default="fra", help="Tesseract language (default fra)")
     args = ap.parse_args()
 
-    slides_dir = Path(args.slides)
+    slides_dir = Path(args.slides) if args.slides else resolve_deck_dir()
     manifest_path = slides_dir / "manifest.json"
     if not manifest_path.exists():
         sys.exit(f"[ERROR] Slides manifest not found: {manifest_path}")
+    print(f"[0/3] Deck: {slides_dir}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     src_map = None
