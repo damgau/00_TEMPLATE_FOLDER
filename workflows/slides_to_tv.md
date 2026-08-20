@@ -31,6 +31,9 @@ symmetric bars that match the deck (or a clean white/black), readable text; and 
 
 ## Tools Used
 
+- `tools/run_slides_to_tv.py` — **autonomous runner**: preflight → discover → convert → verify →
+  report. Runs steps 1–4 unattended; see *Autonomous run* below. Use this by default; the raw
+  converter below is what it calls and remains available for a one-off manual run.
 - `tools/slides_to_tv.py` — the whole converter. Ingests the deck, reframes each slide to 1920×1080
   (contain + symmetric bars), writes the PNGs + `manifest.json`. Lazily resolves `soffice` with an
   `ffbin.py`-style cached resolver (`SOFFICE_BIN` → PATH → known install glob → guided error).
@@ -56,6 +59,52 @@ symmetric bars that match the deck (or a clean white/black), readable text; and 
 5. **Import into Premiere** onto **V3** (the slide track). See *Premiere import* below for the exact
    setting that displays the square-pixel still as correct 16:9.
 6. Re-running the same deck is safe — the output dir is scope-cleaned first (idempotent).
+
+## Autonomous run (steps 1–4 in one command)
+
+`tools/run_slides_to_tv.py` runs this workflow unattended. It **wraps** `slides_to_tv.py` in a
+subprocess and never reimplements it — the PNGs and `manifest.json` are byte-identical to a manual
+run (verified by hashing the output dir both ways).
+
+```
+python tools/run_slides_to_tv.py [--input <deck>] [--output DIR] [--fill auto|white|black|#RRGGBB]
+                                 [--all] [--strict]
+```
+
+- **Step 1 (deps)** → preflight: imports `pypdfium2`/`PIL`/`numpy`, and resolves `soffice` *up front*
+  (only for PPTX input) so a deck can't die mid-convert.
+- **Step 2 (run)** → `--input` is optional: the deck is auto-discovered under `INPUT/` (`*.pdf`,
+  `*.pptx`, or a folder of images). P2 camera cards are skipped whole — their `ICON/` thumbnail BMPs
+  would otherwise read as a folder of exported slides. Several decks → it lists them and asks for
+  `--input`, or converts them all with `--all`.
+- **Step 3 (console)** → the converter's output is streamed *and* parsed; `[WARN]` lines become
+  structured advisories (softness, no numeric sequence, per-page skips).
+- **Step 4 (spot-check)** → every PNG is verified, not sampled: exactly 1920×1080 RGB; contiguous
+  `n`/filenames; unique, increasing `source_page`; the declared `bar_color` matches the actual pixels;
+  and — against the **true source** (PDF page, `.tmp/<stem>.pdf` for PPTX, or the source image file) —
+  the slide is contained, undistorted and centred.
+- **Step 5 (Premiere)** stays human. The runner stops at the converter boundary and prints the handoff
+  to `place_slides`; it deliberately does not chain into it (separate workflow, own inputs).
+
+Exit **0** = converted and all hard checks passed; **1** = preflight, convert, or a verification check
+failed. `--strict` promotes advisories to failures for unattended use.
+
+Report → **`.tmp/slides_to_tv_report.json`**. It must *not* go in the deck's output dir: `prepare_output()`
+treats any non-`*.png`/`manifest.json` file as foreign and refuses to run, so a report written there
+would break the next run's idempotency.
+
+### How the no-stretch check works (and why it isn't the obvious one)
+
+The obvious test — "every pixel outside the content box is the bar colour" — is **vacuous when the
+slide's own content matches the bars** (a dark slide on black bars): a slide stretched to fill still
+passes it. So stretching is caught structurally instead: the source must correlate better with the
+contained content box than with the whole frame. On the real deck, correct slides clear this by
+**+0.15…+0.21**; a slide stretched to fill scores **−0.16**. It's a sign test, not a tuned threshold.
+Both checks are kept — the pixel test catches off-centre placement, the correlation test catches
+stretching and wrong/misplaced content (floor `CONTENT_MATCH_MIN = 0.90`; correct slides measured ≥ 0.970).
+
+**Not verified: text readability** — that needs OCR and is out of this workflow's scope. It is the one
+residual visual check, and the runner says so on every run rather than implying full sign-off.
 
 ### `--fill` modes
 
@@ -166,6 +215,17 @@ duration / start-snap. See `workflows/place_slides.md`.
 
 ## Changelog
 
+- 2026-08-07 — Added `tools/run_slides_to_tv.py`, making the workflow autonomous: steps 1–4 (deps,
+  run, console review, spot-check) now run unattended in one command; step 5 (Premiere) remains the
+  human boundary. The converter is **unchanged** — the runner wraps it in a subprocess and output was
+  confirmed byte-identical by hashing the output dir against a direct run. Verified on the real PPTX
+  (28 slides, 28/28 geometry-verified) and a synthetic 4:3 image folder, plus tamper tests proving the
+  verifier catches stretch, off-centre placement, wrong content, wrong canvas size and missing PNGs.
+  **Learned:** (1) the naive "outside the box is bar-coloured" no-stretch test is vacuous when slide
+  content matches the bar colour — replaced with a source-correlation sign test; (2) auto-discovery had
+  to be taught to skip P2 camera cards, whose `ICON/` BMPs look exactly like an exported-slide folder;
+  (3) the runner must pass **project-relative** paths, because the converter records `--input` verbatim
+  in `manifest["source"]` and absolute paths made the manifest differ from a manual run.
 - 2026-06-24 — Initial version. Built `tools/slides_to_tv.py` (PDF via pypdfium2, PPTX via LibreOffice
   `soffice.com`, image folder via open-attempt junk filter + natural sort). Verified on all three real
   inputs: PDF (30pp, white seamless bars, text), PPTX (15pp 16:9, accents OK), image folder (46/46,

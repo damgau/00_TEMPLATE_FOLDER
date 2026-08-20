@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -47,6 +48,11 @@ def progress_path_for(output_path) -> Path:
 
 
 class ProgressReporter:
+    # Retry budget for the atomic replace (see _write). Total worst-case stall
+    # is ~0.3s, short enough to be invisible next to a per-frame detector.
+    _RETRIES = 5
+    _RETRY_DELAY = 0.02
+
     def __init__(self, output_path, total: int | None = None,
                  label: str = "", min_interval: float = 1.0):
         self.path = progress_path_for(output_path)
@@ -58,6 +64,8 @@ class ProgressReporter:
         self._last_write = 0.0
         self.processed = 0
         self._phase = "starting"
+        self._write_errors = 0
+        self._warned = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._write("starting", 0, "initialising")
 
@@ -117,7 +125,36 @@ class ProgressReporter:
         }
         # Atomic: write a pid-scoped temp then replace, so concurrent readers
         # always see a complete file.
+        #
+        # Windows caveat: os.replace() onto an existing destination fails with
+        # PermissionError/WinError 5 while *anything else* holds that file open
+        # — a watch_progress.py poll, an editor tab showing the sidecar, the
+        # search indexer, or an AV scanner. Python's open() does not grant
+        # FILE_SHARE_DELETE, so even a read-only reader blocks the rename. Those
+        # handles are held for milliseconds, so retry briefly; and since this is
+        # an advisory sidecar, never let it kill the stage that's reporting.
         tmp = self.path.with_name(f"{self.path.name}.{self.pid}.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, self.path)
+        try:
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            for attempt in range(self._RETRIES):
+                try:
+                    os.replace(tmp, self.path)
+                    break
+                except PermissionError:
+                    if attempt == self._RETRIES - 1:
+                        raise
+                    time.sleep(self._RETRY_DELAY * (attempt + 1))
+        except OSError as exc:
+            self._write_errors += 1
+            if not self._warned:
+                self._warned = True
+                print(f"[progress] WARNING: cannot update {self.path.name} "
+                      f"({exc}); progress reporting continues best-effort.",
+                      file=sys.stderr, flush=True)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        # Advance the throttle either way, so a locked sidecar cannot turn the
+        # hot loop into a retry storm.
         self._last_write = now
